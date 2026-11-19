@@ -1,15 +1,37 @@
 """Backend test-suite. Run from the backend folder:   python tests/test_api.py
-Uses a temporary database and upload folder, so your real data is never touched."""
+Uses a temporary MongoDB database and upload folder, so application data is untouched."""
 import io, os, sys, struct, tempfile, zlib, json
 from pathlib import Path
 
 tmp = tempfile.mkdtemp()
-os.environ.update(DATABASE_PATH=f"{tmp}/t.db", UPLOAD_DIR=f"{tmp}/up", RATE_LIMIT="false",
-                  ADMIN_EMAIL="admin@campusx.local", ADMIN_PASSWORD="ChangeMe123!", SECRET_KEY="test")
+os.environ.update(MONGO_URI="mongodb://127.0.0.1:27017", MONGO_DB_NAME=f"campusx_test_{os.getpid()}",
+                  UPLOAD_DIR=f"{tmp}/up", RATE_LIMIT="false",
+                  ADMIN_EMAIL="admin@campusx.local", ADMIN_PASSWORD="ChangeMe123!", SECRET_KEY="test",
+                  CLOUDINARY_URL="cloudinary://test:test@demo")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app as A
 A.init_db()
 app = A.app
+cloudinary_assets = {}
+deleted_cloudinary_assets = []
+cloudinary_upload_options = []
+
+def fake_cloudinary_upload(file, **options):
+    cloudinary_upload_options.append(options)
+    extension = Path(file.name).suffix[1:]
+    asset = {"public_id": options["public_id"],
+             "secure_url": f"https://res.cloudinary.com/demo/{options['resource_type']}/authenticated/{options['public_id']}.{extension}",
+             "format": extension}
+    cloudinary_assets[asset["public_id"]] = asset
+    return asset
+
+def fake_cloudinary_destroy(public_id, **options):
+    deleted_cloudinary_assets.append(public_id)
+    cloudinary_assets.pop(public_id, None)
+    return {"result": "ok"}
+
+A.cloudinary.uploader.upload = fake_cloudinary_upload
+A.cloudinary.uploader.destroy = fake_cloudinary_destroy
 
 def png(color=(120, 60, 200), w=8, h=8):
     raw = b"".join(b"\x00" + bytes(color) * w for _ in range(h))
@@ -61,8 +83,14 @@ r = post_form(a, "/api/kyc", kyc_form("Asha Rao", ext="id.png", data=b"this is t
 r = post_form(a, "/api/kyc", kyc_form("Asha Rao", data=b"\x89PNG\r\n\x1a\n" + b"0" * (5 * 1024 * 1024 + 10))); check("KYC > 5 MB rejected", r.status_code == 400)
 r = post_form(a, "/api/kyc", kyc_form("Asha Rao", course="")); check("KYC missing field rejected", r.status_code == 400)
 r = post_form(a, "/api/kyc", kyc_form("Asha Rao", sid="S1")); check("KYC valid PNG -> 201 pending", r.status_code == 201, r.status_code)
+check("KYC uploads use authenticated Cloudinary assets without local copies",
+      cloudinary_upload_options[-1]["type"] == "authenticated"
+      and cloudinary_upload_options[-1]["resource_type"] == "image"
+      and not list(A.KYC_DIR.iterdir()))
 r = post_form(b, "/api/kyc", kyc_form("Ravi Kumar", sid="S1")); check("same college ID on a 2nd account -> 409", r.status_code == 409, r.status_code)
 post_form(b, "/api/kyc", kyc_form("Ravi Kumar", sid="S2", ext="id.pdf", data=b"%PDF-1.4 fake"))
+check("PDF KYC uploads use Cloudinary raw storage",
+      cloudinary_upload_options[-1]["resource_type"] == "raw")
 post_form(c3, "/api/kyc", kyc_form("Meera Jain", sid="S3"))
 r = app.test_client().post("/api/login", json={"email": "asha@x.edu", "password": "secret1"})
 check("login while KYC pending -> no next + message", r.status_code == 200 and J(r)["next"] is None and "reviewed" in J(r)["message"], J(r))
@@ -74,14 +102,33 @@ check("student session cannot use admin API", a.get("/api/admin/kyc").status_cod
 check("wrong admin password -> 401", adm.post("/api/admin/login", json={"email": "admin@campusx.local", "password": "x"}).status_code == 401)
 r = adm.post("/api/admin/login", json={"email": "admin@campusx.local", "password": "ChangeMe123!"})
 check("admin login returns admin_id/name/email", r.status_code == 200 and {"admin_id", "name", "email"} <= set(J(r)), J(r))
+same_browser = app.test_client()
+same_browser.post("/api/admin/login", json={"email": "admin@campusx.local", "password": "ChangeMe123!"})
+same_browser_signup = signup(same_browser, "Same Browser Student", "same-browser@x.edu")
+check("student signup preserves admin session in the same browser",
+      same_browser_signup.status_code == 201 and same_browser.get("/api/admin/me").status_code == 200)
+same_browser.post("/api/admin/logout")
+check("explicit admin logout ends the preserved admin session",
+      same_browser.get("/api/admin/me").status_code == 401)
+with A.db() as mongo:
+    mongo.users.delete_one({"email": "same-browser@x.edu"})
 st = J(adm.get("/api/admin/stats"))["stats"]
 check("admin stats counts", st == {"total_users": 5, "pending": 3, "approved": 0, "rejected": 0}, st)
 apps = J(adm.get("/api/admin/kyc"))["applications"]
 check("admin list has fields used by the panel", all({"kyc_id", "user_id", "name", "email", "file_name", "status", "submitted_at"} <= set(x) for x in apps) and len(apps) == 3)
 asha = next(x for x in apps if x["email"] == "asha@x.edu")
-r = adm.get(f"/api/admin/kyc/document/{asha['kyc_id']}"); check("admin sees ID image (image/png)", r.status_code == 200 and r.mimetype == "image/png", r.mimetype)
+r = adm.get(f"/api/admin/kyc/document/{asha['kyc_id']}")
+check("admin gets a signed private Cloudinary KYC URL", r.status_code == 302 and "download" in r.headers.get("Location", ""))
+check("KYC document endpoint rejects non-admin users",
+      anon.get(f"/api/admin/kyc/document/{asha['kyc_id']}").status_code == 401)
 pdf = next(x for x in apps if x["email"] == "ravi@x.edu")
-check("PDF served with application/pdf", adm.get(f"/api/admin/kyc/document/{pdf['kyc_id']}").mimetype == "application/pdf")
+pdf_response = adm.get(f"/api/admin/kyc/document/{pdf['kyc_id']}")
+check("PDF KYC document uses a signed Cloudinary URL",
+      pdf_response.status_code == 302 and "raw" in pdf_response.headers.get("Location", ""))
+asha_kyc = A.mongo_db.kyc.find_one({"user_id": asha["user_id"]})
+check("KYC Cloudinary URL and ID are stored in MongoDB",
+      asha_kyc["document_url"] == asha_kyc["cloudinary_asset"]["secure_url"]
+      and asha_kyc["cloudinary_asset"]["public_id"] in cloudinary_assets)
 check("reject needs a reason", adm.post(f"/api/admin/kyc/{asha['user_id']}/reject", json={}).status_code == 400)
 r = adm.post(f"/api/admin/kyc/{asha['user_id']}/reject", json={"admin_id": 1, "reason": "Photo is blurry"}); check("admin rejects by USER id", r.status_code == 200, J(r))
 r = app.test_client().post("/api/login", json={"email": "asha@x.edu", "password": "secret1"})
@@ -99,15 +146,26 @@ r = post_form(a, "/api/profile", profile_form("Asha", photos=2)); check("profile
 f = profile_form("Asha"); f["photo1"] = (io.BytesIO(b"not an image"), "x.jpg"); r = post_form(a, "/api/profile", f); check("profile fake image rejected", r.status_code == 400)
 r = post_form(a, "/api/profile", profile_form("Asha", gender="alien")); check("profile invalid gender rejected", r.status_code == 400)
 r = post_form(a, "/api/profile", profile_form("Asha")); check("profile saved -> dashboard.html", r.status_code == 200 and J(r)["next"] == "dashboard.html", J(r))
+check("profile photos upload to Cloudinary without local copies",
+      all(option["type"] == "authenticated" for option in cloudinary_upload_options[-3:])
+      and not list(A.PROFILE_DIR.iterdir()))
 post_form(b, "/api/profile", profile_form("Ravi", age="22", hobbies="coding, cricket, music", bio="coder"))
 post_form(c3, "/api/profile", profile_form("Meera", age="20", hobbies="painting, travel", bio="artist", course="BBA", year="1", gender="female"))
 me = J(a.get("/api/me")); check("/api/me returns raw profile for edit form", me["profile"]["raw"]["hobbies"] == "music, coding, football" and len(me["profile"]["photos"]) == 3, me.get("profile", {}).get("raw"))
 r = post_form(a, "/api/profile", profile_form("Asha2", photos=0)); check("edit profile without re-uploading photos works", r.status_code == 200 and J(r)["profile"]["name"] == "Asha2", J(r))
-old_photo = J(a.get("/api/me"))["profile"]["photos"][0]
-r = post_form(a, "/api/profile", profile_form("Asha", photos=0, **{"photo0": (io.BytesIO(png((1, 2, 3))), "n.png")})); new_photo = J(a.get("/api/me"))["profile"]["photos"][0]
-check("replacing one photo changes only that photo + old file deleted", new_photo != old_photo and not (Path(A.PROFILE_DIR) / old_photo.split("/")[-1]).exists())
-check("photo is served to logged-in verified student", a.get(new_photo).status_code == 200 and a.get(new_photo).mimetype == "image/png")
-check("photo not served to anonymous", anon.get(new_photo).status_code == 401)
+asha_id = J(a.get("/api/me"))["user"]["id"]
+old_asset = A.mongo_db.profiles.find_one({"user_id": asha_id})["photos"][0]
+photo_url = J(a.get("/api/me"))["profile"]["photos"][0]
+r = post_form(a, "/api/profile", profile_form("Asha", photos=0, **{"photo0": (io.BytesIO(png((1, 2, 3))), "n.png")}))
+new_asset = A.mongo_db.profiles.find_one({"user_id": asha_id})["photos"][0]
+check("replacing a profile photo updates MongoDB and deletes its old Cloudinary asset",
+      r.status_code == 200 and old_asset["public_id"] != new_asset["public_id"]
+      and old_asset["public_id"] in deleted_cloudinary_assets
+      and new_asset["secure_url"] == cloudinary_assets[new_asset["public_id"]]["secure_url"])
+photo_response = a.get(photo_url)
+check("profile photo is delivered through a signed Cloudinary URL",
+      photo_response.status_code == 302 and "/image/download?" in photo_response.headers.get("Location", ""))
+check("profile photo is not served to anonymous users", anon.get(photo_url).status_code == 401)
 
 # --------------------------------------------------------- discover / like / chat
 d = J(a.get("/api/discover"))["profiles"]
@@ -202,14 +260,6 @@ x1.post("/api/like", json={"user_id": ids["Lata"]}); x2.post("/api/like", json={
 chunk, _ = read_until(itx, "event: match"); check("first liker is told about the match instantly", event_data(chunk)["name"] == "Lata", chunk)
 rx.close()
 
-# an old database (made before these features) is upgraded without losing data
-import sqlite3
-old = f"{tmp}/old.db"; con = sqlite3.connect(old); con.row_factory = sqlite3.Row
-con.executescript("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); CREATE TABLE messages(id INTEGER PRIMARY KEY, sender_id INT, receiver_id INT, body TEXT, created_at TEXT); INSERT INTO messages VALUES(1,1,2,'old msg','t');")
-A.ensure_columns(con); cols = {r["name"] for r in con.execute("PRAGMA table_info(messages)")}
-check("old database upgraded (delivered_at, read_at added, data kept)", {"delivered_at", "read_at"} <= cols and con.execute("SELECT body FROM messages").fetchone()[0] == "old msg")
-con.close()
-
 # ---------------------------------------------------------- password reset
 logs = []
 import logging
@@ -236,6 +286,8 @@ check("session cookie is HttpOnly + SameSite=Lax", "HttpOnly" in ck and "SameSit
 check("frontend page served (login.html)", app.test_client().get("/login.html").status_code == 200)
 check("python source not served", app.test_client().get("/app.py").status_code == 404 and app.test_client().get("/../app.py").status_code == 404)
 check("unknown API path -> JSON 404", app.test_client().get("/api/nope").get_json()["success"] is False)
+check("MongoDB persists application records", A.mongo_db.users.count_documents({}) == 8
+      and A.mongo_db.profiles.count_documents({}) == 5 and A.mongo_db.messages.count_documents({}) >= 4)
 A.app.config["RATE_LIMIT"] = True
 codes = [app.test_client().post("/api/login", json={"email": "ratelimit@x.edu", "password": "x"}).status_code for _ in range(10)]
 check("login rate limit kicks in (429)", 429 in codes, codes)
@@ -245,4 +297,6 @@ passed = sum(1 for _, ok_, _ in RESULTS if ok_)
 for n, ok_, g in RESULTS:
     print(("PASS  " if ok_ else "FAIL  ") + n + ("" if ok_ else f"   -> got: {g}"))
 print(f"\n{passed}/{len(RESULTS)} tests passed")
+A.mongo_client.drop_database(A.MONGO_DB_NAME)
+A.mongo_client.close()
 sys.exit(0 if passed == len(RESULTS) else 1)

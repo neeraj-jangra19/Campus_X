@@ -1,0 +1,6 @@
+.env
+.secret_key
+uploads/
+campusx_v2.db
+venv/
+__pycache__/

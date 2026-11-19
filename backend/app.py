@@ -1,10 +1,10 @@
-"""CampusX backend: Flask + SQLite.
+"""CampusX backend: Flask + MongoDB.
 
 Serves the REST API under /api, protected media under /media and (for convenience)
 the frontend pages from ../frontend, so the whole project runs with one command:
     python app.py   ->   http://127.0.0.1:5000
 """
-import os, re, json, time, queue, threading, hashlib, secrets, sqlite3, smtplib, logging
+import os, re, json, time, queue, threading, hashlib, secrets, smtplib, logging, io
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from flask import Flask, Response, request, jsonify, session, send_from_directory, redirect, abort
+from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
@@ -22,13 +24,22 @@ try:
 except ImportError:  # python-dotenv is optional
     pass
 
+import cloudinary
+import cloudinary.uploader
+import cloudinary.utils
+from cloudinary.exceptions import Error as CloudinaryError
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("campusx")
 
 # --------------------------------------------------------------------------- config
 BASE = Path(__file__).resolve().parent
 FRONTEND_DIR = Path(os.getenv("FRONTEND_DIR", BASE.parent / "frontend"))
-DB_PATH = Path(os.getenv("DATABASE_PATH", BASE / "campusx_v2.db"))
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017")
+MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "campusx")
+cloudinary.config(secure=True)
+mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+mongo_db = mongo_client[MONGO_DB_NAME]
 UPLOADS = Path(os.getenv("UPLOAD_DIR", BASE / "uploads"))
 KYC_DIR, PROFILE_DIR = UPLOADS / "kyc", UPLOADS / "profiles"
 for d in (KYC_DIR, PROFILE_DIR):
@@ -77,105 +88,114 @@ QUESTIONS = ["What's something you're always up for?",
              "What's your perfect college day?",
              "What's something you want to try this year?"]
 MIME = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp", "pdf": "application/pdf"}
+MEDIA_URL_TTL = 10 * 60
 
 # ------------------------------------------------------------------------- database
 @contextmanager
 def db():
-    c = sqlite3.connect(DB_PATH, timeout=15)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
+    yield mongo_db
+
+def allocate_id(c, collection):
+    return c.counters.find_one_and_update(
+            {"_id": collection}, {"$inc": {"seq": 1}}, upsert=True,
+            return_document=ReturnDocument.AFTER)["seq"]
+
+def insert(c, collection, values):
+    values = dict(values)
+    if "id" not in values:
+        values["id"] = allocate_id(c, collection)
+    values["_id"] = values["id"]
+    c[collection].insert_one(values)
+    return values["id"]
+
+class MediaStorageError(Exception):
+    pass
+
+def upload_media(data, category, uid, kind):
+    config = cloudinary.config()
+    if not (config.cloud_name and config.api_key and config.api_secret):
+        raise MediaStorageError("Cloudinary is not configured. Set CLOUDINARY_URL in backend/.env.")
+    resource_type = "raw" if kind == "pdf" else "image"
+    public_id = f"campusx/{category}/{uid}/{secrets.token_hex(16)}"
+    if resource_type == "raw":
+        public_id += f".{kind}"
+    stream = io.BytesIO(data)
+    stream.name = f"{category}-{uid}.{kind}"
     try:
-        yield c
-        c.commit()
-    except Exception:
-        c.rollback()
-        raise
-    finally:
-        c.close()
+        result = cloudinary.uploader.upload(stream, public_id=public_id, resource_type=resource_type,
+            type="authenticated", overwrite=False, use_filename=False, unique_filename=False,
+            tags=["campusx", category])
+    except CloudinaryError as exc:
+        log.exception("Cloudinary upload failed.")
+        raise MediaStorageError("Cloudinary upload failed. Please try again.") from exc
+    return {"public_id": result["public_id"], "secure_url": result["secure_url"],
+            "resource_type": resource_type, "delivery_type": "authenticated",
+            "format": result.get("format") or kind}
+
+def delete_media(asset):
+    if not isinstance(asset, dict) or not asset.get("public_id"):
+        return
+    try:
+        result = cloudinary.uploader.destroy(asset["public_id"],
+            resource_type=asset.get("resource_type", "image"),
+            type=asset.get("delivery_type", "authenticated"), invalidate=True)
+    except CloudinaryError:
+        log.exception("Cloudinary asset deletion failed for %s.", asset["public_id"])
+        return
+    if result.get("result") not in {"ok", "not found"}:
+        log.error("Cloudinary did not delete asset %s: %s", asset["public_id"], result.get("result"))
+
+def cleanup_media_reference(reference, legacy_directory):
+    if isinstance(reference, dict):
+        delete_media(reference)
+    elif isinstance(reference, str):
+        if Path(reference).name != reference:
+            log.error("Refusing to delete invalid legacy media path.")
+            return
+        try:
+            (legacy_directory / reference).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.exception("Could not remove legacy media file %s.", reference)
+
+def private_media_url(asset):
+    return cloudinary.utils.private_download_url(
+        asset["public_id"], asset.get("format"),
+        resource_type=asset.get("resource_type", "image"),
+        type=asset.get("delivery_type", "authenticated"),
+        attachment=False,
+        expires_at=int(time.time()) + MEDIA_URL_TTL)
+
+def init_db():
+    c = mongo_db
+    c.users.create_index([("email", ASCENDING)], unique=True)
+    c.admins.create_index([("email", ASCENDING)], unique=True)
+    c.kyc.create_index([("user_id", ASCENDING)], unique=True)
+    c.profiles.create_index([("user_id", ASCENDING)], unique=True)
+    c.likes.create_index([("from_user", ASCENDING), ("to_user", ASCENDING)], unique=True)
+    c.passes.create_index([("from_user", ASCENDING), ("to_user", ASCENDING)], unique=True)
+    c.connections.create_index([("user_a", ASCENDING), ("user_b", ASCENDING)], unique=True)
+    c.messages.create_index([("sender_id", ASCENDING), ("receiver_id", ASCENDING), ("id", ASCENDING)])
+    c.messages.create_index([("receiver_id", ASCENDING), ("sender_id", ASCENDING), ("read_at", ASCENDING)])
+    c.password_resets.create_index([("token_hash", ASCENDING)], unique=True)
+    c.reports.create_index([("reporter_id", ASCENDING), ("reported_id", ASCENDING)], unique=True)
+    email = os.getenv("ADMIN_EMAIL", "admin@campusx.local").strip().lower()
+    name = os.getenv("ADMIN_NAME", "CampusX Administrator")
+    pw = os.getenv("ADMIN_PASSWORD", "campusX@2026")
+    row = c.admins.find_one({"email": email})
+    if not row:
+        insert(c, "admins", {"name": name, "email": email, "password_hash": generate_password_hash(pw)})
+    else:
+        changes = {"name": name}
+        if not check_password_hash(row["password_hash"], pw):
+            changes["password_hash"] = generate_password_hash(pw)
+        c.admins.update_one({"_id": row["_id"]}, {"$set": changes})
+    if os.getenv("ADMIN_PASSWORD", "campusX@2026") == "campusX@2026":
+        log.warning("Admin is using the default password. Change ADMIN_PASSWORD in .env before real use.")
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, full_name TEXT NOT NULL,
-  email TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'kyc_pending', created_at TEXT NOT NULL, last_seen TEXT);
-CREATE TABLE IF NOT EXISTS admins(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
-  email TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS kyc(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL UNIQUE,
-  full_name TEXT NOT NULL, college TEXT NOT NULL, student_id TEXT NOT NULL,
-  course TEXT NOT NULL, year TEXT NOT NULL, original_file TEXT NOT NULL,
-  stored_file TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-  reason TEXT, submitted_at TEXT NOT NULL, reviewed_at TEXT,
-  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS profiles(
-  user_id INTEGER PRIMARY KEY, nickname TEXT NOT NULL, age INTEGER NOT NULL,
-  gender TEXT, course TEXT, year TEXT, height TEXT, hometown TEXT, hosteller TEXT,
-  religion TEXT, hobbies TEXT, bio TEXT, q1 TEXT, q2 TEXT, q3 TEXT,
-  photos TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL,
-  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS likes(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, from_user INTEGER NOT NULL, to_user INTEGER NOT NULL,
-  created_at TEXT NOT NULL, UNIQUE(from_user,to_user),
-  FOREIGN KEY(from_user) REFERENCES users(id) ON DELETE CASCADE,
-  FOREIGN KEY(to_user) REFERENCES users(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS passes(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, from_user INTEGER NOT NULL, to_user INTEGER NOT NULL,
-  created_at TEXT NOT NULL, UNIQUE(from_user,to_user),
-  FOREIGN KEY(from_user) REFERENCES users(id) ON DELETE CASCADE,
-  FOREIGN KEY(to_user) REFERENCES users(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS connections(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, user_a INTEGER NOT NULL, user_b INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'accepted', created_at TEXT NOT NULL, UNIQUE(user_a,user_b),
-  CHECK(user_a < user_b),
-  FOREIGN KEY(user_a) REFERENCES users(id) ON DELETE CASCADE,
-  FOREIGN KEY(user_b) REFERENCES users(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS messages(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER NOT NULL, receiver_id INTEGER NOT NULL,
-  body TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT, read_at TEXT,
-  FOREIGN KEY(sender_id) REFERENCES users(id) ON DELETE CASCADE,
-  FOREIGN KEY(receiver_id) REFERENCES users(id) ON DELETE CASCADE);
-CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, id);
-CREATE TABLE IF NOT EXISTS password_resets(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, token_hash TEXT NOT NULL UNIQUE,
-  expires_at TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0,
-  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS reports(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL, reported_id INTEGER NOT NULL,
-  reason TEXT, created_at TEXT NOT NULL, UNIQUE(reporter_id,reported_id),
-  FOREIGN KEY(reporter_id) REFERENCES users(id) ON DELETE CASCADE,
-  FOREIGN KEY(reported_id) REFERENCES users(id) ON DELETE CASCADE);
-"""
-
-def ensure_columns(c):
-    """Upgrade a database created by an older version (adds the chat columns)."""
-    for table, col in (("messages", "delivered_at"), ("messages", "read_at"), ("users", "last_seen")):
-        have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
-        if col not in have:
-            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
-
-def init_db():
-    with db() as c:
-        c.executescript(SCHEMA)
-        ensure_columns(c)
-        c.execute("CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(receiver_id, sender_id, read_at)")
-        email = os.getenv("ADMIN_EMAIL", "admin@campusx.local").strip().lower()
-        name = os.getenv("ADMIN_NAME", "CampusX Administrator")
-        pw = os.getenv("ADMIN_PASSWORD", "campusX@2026")
-        row = c.execute("SELECT id, password_hash FROM admins WHERE email=?", (email,)).fetchone()
-        if not row:
-            c.execute("INSERT INTO admins(name,email,password_hash) VALUES(?,?,?)",
-                      (name, email, generate_password_hash(pw)))
-        else:  # keep admin credentials in sync with .env
-            c.execute("UPDATE admins SET name=? WHERE id=?", (name, row["id"]))
-            if not check_password_hash(row["password_hash"], pw):
-                c.execute("UPDATE admins SET password_hash=? WHERE id=?",
-                          (generate_password_hash(pw), row["id"]))
-    if os.getenv("ADMIN_PASSWORD", "ChangeMe123!") == "ChangeMe123!":
-        log.warning("Admin is using the default password. Change ADMIN_PASSWORD in .env before real use.")
 
 # ------------------------------------------------------------------------- helpers
 def ok(**kw):
@@ -225,7 +245,7 @@ def current_user():
     if not uid:
         return None
     with db() as c:
-        r = c.execute("SELECT id, full_name, email, status FROM users WHERE id=?", (uid,)).fetchone()
+        r = c.users.find_one({"id": uid}, {"_id": 0, "id": 1, "full_name": 1, "email": 1, "status": 1})
     if not r:
         session.pop("uid", None)
     return dict(r) if r else None
@@ -259,7 +279,7 @@ def admin_required(fn):
         if not aid:
             return fail("Admin login required.", 401)
         with db() as c:
-            if not c.execute("SELECT 1 FROM admins WHERE id=?", (aid,)).fetchone():
+            if not c.admins.find_one({"id": aid}, {"_id": 1}):
                 session.pop("aid", None)
                 return fail("Admin login required.", 401)
         return fn(*a, **k)
@@ -291,10 +311,16 @@ def score(me, other):
     return round(min(s, 1.0), 3)
 
 def photo_list(row):
+    photos = row["photos"] or []
     try:
-        return [p for p in json.loads(row["photos"] or "[]") if p]
-    except ValueError:
+        if isinstance(photos, str):
+            photos = json.loads(photos)
+        return [p for p in photos if p]
+    except (TypeError, ValueError):
         return []
+
+def profile_photo_url(uid, index):
+    return f"/media/profile/{uid}/{index}"
 
 def interests(row):
     out = []
@@ -306,6 +332,7 @@ def interests(row):
 
 def public_profile(row, sc=None):
     qs = [row["q1"], row["q2"], row["q3"]]
+    photos = photo_list(row)
     d = {
         "id": row["user_id"], "name": row["nickname"], "age": row["age"],
         "gender": GENDERS.get(row["gender"], row["gender"] or "-"),
@@ -314,7 +341,7 @@ def public_profile(row, sc=None):
         "residence": RESIDENCE.get(row["hosteller"], row["hosteller"] or "-"),
         "hometown": row["hometown"] or "-", "interests": interests(row), "bio": row["bio"] or "",
         "prompts": [[QUESTIONS[i], a] for i, a in enumerate(qs) if a],
-        "photos": [f"/media/profile/{p}" for p in photo_list(row)],
+        "photos": [profile_photo_url(row["user_id"], i) for i in range(len(photos))],
     }
     if sc is not None:
         d["score"] = sc
@@ -328,7 +355,7 @@ def own_profile(row):
     return d
 
 def get_profile_row(c, uid):
-    return c.execute("SELECT * FROM profiles WHERE user_id=?", (uid,)).fetchone()
+    return c.profiles.find_one({"user_id": uid})
 
 # --------------------------------------------------------------- request hooks
 @app.before_request
@@ -396,11 +423,11 @@ def signup():
         return fail("Password is too long.")
     try:
         with db() as c:
-            uid = c.execute("INSERT INTO users(full_name,email,password_hash,created_at) VALUES(?,?,?,?)",
-                            (name, ident, generate_password_hash(pw), now())).lastrowid
-    except sqlite3.IntegrityError:
+            uid = insert(c, "users", {"full_name": name, "email": ident,
+                "password_hash": generate_password_hash(pw), "status": "kyc_pending", "created_at": now()})
+    except DuplicateKeyError:
         return fail("This email / college ID is already registered.", 409)
-    session.clear()
+    session.pop("uid", None)
     session.permanent = True
     session["uid"] = uid
     return ok(message="Account created. Please verify your college ID.", next="kyc.html"), 201
@@ -408,7 +435,7 @@ def signup():
 def next_page(u):
     """Where should this user go after logging in?"""
     with db() as c:
-        k = c.execute("SELECT status, reason FROM kyc WHERE user_id=?", (u["id"],)).fetchone()
+        k = c.kyc.find_one({"user_id": u["id"]}, {"_id": 0, "status": 1, "reason": 1})
         prof = get_profile_row(c, u["id"])
     if u["status"] == "verified":
         return ("dashboard.html" if prof else "profile.html"), None
@@ -425,7 +452,7 @@ def login():
     if not allowed(f"login:{request.remote_addr}:{ident}", 8, 600):
         return fail("Too many login attempts. Please wait a few minutes.", 429)
     with db() as c:
-        u = c.execute("SELECT * FROM users WHERE email=?", (ident,)).fetchone()
+        u = c.users.find_one({"email": ident})
     if not u or not check_password_hash(u["password_hash"], str(d.get("password", ""))):
         return fail("Incorrect email / college ID or password.", 401)
     session.pop("uid", None)
@@ -445,8 +472,8 @@ def me():
     u = request.user
     with db() as c:
         p = get_profile_row(c, u["id"])
-        k = c.execute("SELECT status, reason FROM kyc WHERE user_id=?", (u["id"],)).fetchone()
-    return ok(user=u, kyc=dict(k) if k else {"status": "not_submitted"},
+        k = c.kyc.find_one({"user_id": u["id"]}, {"_id": 0, "status": 1, "reason": 1})
+    return ok(user=u, kyc=k or {"status": "not_submitted"},
               profile=own_profile(p) if p else None)
 
 # --------------------------------------------------------------------------- KYC
@@ -469,40 +496,43 @@ def kyc_submit():
     data, kind = read_upload(up, MAX_KYC, {"png", "jpg", "pdf"})
     if data is None:
         return fail(kind if kind != "Unsupported file type." else "Please upload a PNG, JPG or PDF file.")
-    stored = f"{secrets.token_hex(16)}.{kind}"
     original = secure_filename(up.filename)[:100] or f"id.{kind}"
+    try:
+        asset = upload_media(data, "kyc", u["id"], kind)
+    except MediaStorageError as exc:
+        return fail(str(exc), 503)
     with db() as c:
-        dup = c.execute("""SELECT 1 FROM kyc WHERE lower(college)=lower(?) AND lower(student_id)=lower(?)
-                           AND user_id<>? AND status IN ('pending','approved')""",
-                        (f["college"], f["studentId"], u["id"])).fetchone()
+        dup = c.kyc.find_one({"college": {"$regex": f"^{re.escape(f['college'])}$", "$options": "i"},
+                              "student_id": {"$regex": f"^{re.escape(f['studentId'])}$", "$options": "i"},
+                              "user_id": {"$ne": u["id"]}, "status": {"$in": ["pending", "approved"]}},
+                             {"_id": 1})
         if dup:
+            delete_media(asset)
             return fail("This college ID is already linked to another account.", 409)
-        old = c.execute("SELECT stored_file FROM kyc WHERE user_id=?", (u["id"],)).fetchone()
-        (KYC_DIR / stored).write_bytes(data)
+        old = c.kyc.find_one({"user_id": u["id"]}, {"stored_file": 1, "cloudinary_asset": 1})
+        values = {"full_name": f["fullName"], "college": f["college"], "student_id": f["studentId"],
+                  "course": f["course"], "year": f["year"], "original_file": original, "stored_file": None,
+                  "cloudinary_asset": asset, "document_url": asset["secure_url"],
+                  "status": "pending", "reason": None, "submitted_at": now(), "reviewed_at": None}
         if old:
-            c.execute("""UPDATE kyc SET full_name=?,college=?,student_id=?,course=?,year=?,original_file=?,
-                         stored_file=?,status='pending',reason=NULL,submitted_at=?,reviewed_at=NULL WHERE user_id=?""",
-                      (f["fullName"], f["college"], f["studentId"], f["course"], f["year"], original,
-                       stored, now(), u["id"]))
-            try:
-                (KYC_DIR / old["stored_file"]).unlink()
-            except OSError:
-                pass
+            c.kyc.update_one({"user_id": u["id"]}, {"$set": values})
         else:
-            c.execute("""INSERT INTO kyc(user_id,full_name,college,student_id,course,year,original_file,
-                         stored_file,submitted_at) VALUES(?,?,?,?,?,?,?,?,?)""",
-                      (u["id"], f["fullName"], f["college"], f["studentId"], f["course"], f["year"],
-                       original, stored, now()))
-        c.execute("UPDATE users SET status='kyc_pending' WHERE id=?", (u["id"],))
+            insert(c, "kyc", {"user_id": u["id"], **values})
+        c.users.update_one({"id": u["id"]}, {"$set": {"status": "kyc_pending"}})
+    if old:
+        if old.get("cloudinary_asset"):
+            cleanup_media_reference(old["cloudinary_asset"], KYC_DIR)
+        elif old.get("stored_file"):
+            cleanup_media_reference(old["stored_file"], KYC_DIR)
     return ok(message="Verification submitted.", status="pending"), 201
 
 @app.get("/api/kyc/status")
 @login_required
 def kyc_status():
     with db() as c:
-        r = c.execute("SELECT status, reason, submitted_at, reviewed_at FROM kyc WHERE user_id=?",
-                      (request.user["id"],)).fetchone()
-    return ok(**(dict(r) if r else {"status": "not_submitted"}))
+        r = c.kyc.find_one({"user_id": request.user["id"]},
+                           {"_id": 0, "status": 1, "reason": 1, "submitted_at": 1, "reviewed_at": 1})
+    return ok(**(r or {"status": "not_submitted"}))
 
 # -------------------------------------------------------------------------- admin
 @app.post("/api/admin/login")
@@ -512,7 +542,7 @@ def admin_login():
     if not allowed(f"admin:{request.remote_addr}", 8, 600):
         return fail("Too many login attempts. Please wait a few minutes.", 429)
     with db() as c:
-        a = c.execute("SELECT * FROM admins WHERE email=?", (email,)).fetchone()
+        a = c.admins.find_one({"email": email})
     if not a or not check_password_hash(a["password_hash"], str(d.get("password", ""))):
         return fail("Invalid admin credentials.", 401)
     session.pop("aid", None)
@@ -529,15 +559,17 @@ def admin_logout():
 @admin_required
 def admin_me():
     with db() as c:
-        a = c.execute("SELECT id,name,email FROM admins WHERE id=?", (session["aid"],)).fetchone()
-    return ok(admin=dict(a))
+        a = c.admins.find_one({"id": session["aid"]}, {"_id": 0, "id": 1, "name": 1, "email": 1})
+    return ok(admin=a)
 
 @app.get("/api/admin/stats")
 @admin_required
 def admin_stats():
     with db() as c:
-        total = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
-        cnt = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM kyc GROUP BY status")}
+        total = c.users.count_documents({})
+        cnt = {}
+        for r in c.kyc.aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}]):
+            cnt[r["_id"]] = r["n"]
     return ok(stats={"total_users": total, "pending": cnt.get("pending", 0),
                      "approved": cnt.get("approved", 0), "rejected": cnt.get("rejected", 0)})
 
@@ -545,21 +577,35 @@ def admin_stats():
 @admin_required
 def admin_kyc():
     with db() as c:
-        rows = c.execute("""SELECT k.id AS kyc_id, k.user_id, u.email, k.full_name AS name, u.full_name AS signup_name,
-              k.college, k.student_id, k.course, k.year AS academic_year, k.original_file AS file_name,
-              k.status, k.reason AS rejection_reason, k.submitted_at, k.reviewed_at
-              FROM kyc k JOIN users u ON u.id = k.user_id ORDER BY k.submitted_at DESC""").fetchall()
-    return ok(applications=[dict(r) for r in rows])
+        rows = []
+        for k in c.kyc.find().sort("submitted_at", DESCENDING):
+            u = c.users.find_one({"id": k["user_id"]})
+            if u:
+                rows.append({"kyc_id": k["id"], "user_id": k["user_id"], "email": u["email"],
+                    "name": k["full_name"], "signup_name": u["full_name"], "college": k["college"],
+                    "student_id": k["student_id"], "course": k["course"], "academic_year": k["year"],
+                    "file_name": k["original_file"], "status": k["status"],
+                    "rejection_reason": k.get("reason"), "submitted_at": k["submitted_at"],
+                    "reviewed_at": k.get("reviewed_at")})
+    return ok(applications=rows)
 
 @app.get("/api/admin/kyc/document/<int:kid>")
 @admin_required
 def admin_kyc_doc(kid):
     with db() as c:
-        r = c.execute("SELECT stored_file FROM kyc WHERE id=?", (kid,)).fetchone()
+        r = c.kyc.find_one({"id": kid}, {"stored_file": 1, "cloudinary_asset": 1})
     if not r:
         return fail("Document not found.", 404)
-    ext = r["stored_file"].rsplit(".", 1)[-1]
-    return send_from_directory(KYC_DIR, r["stored_file"], mimetype=MIME.get(ext, "application/octet-stream"))
+    if r.get("cloudinary_asset"):
+        try:
+            return redirect(private_media_url(r["cloudinary_asset"]), code=302)
+        except (CloudinaryError, ValueError):
+            log.exception("Could not create a signed KYC document URL.")
+            return fail("The KYC document is temporarily unavailable.", 502)
+    if r.get("stored_file"):
+        ext = r["stored_file"].rsplit(".", 1)[-1]
+        return send_from_directory(KYC_DIR, r["stored_file"], mimetype=MIME.get(ext, "application/octet-stream"))
+    return fail("Document not found.", 404)
 
 def review(user_id, state):
     d = request.get_json(silent=True) or {}
@@ -567,13 +613,13 @@ def review(user_id, state):
     if state == "rejected" and not reason:
         return fail("Please enter a rejection reason.")
     with db() as c:
-        k = c.execute("SELECT id FROM kyc WHERE user_id=?", (user_id,)).fetchone()
+        k = c.kyc.find_one({"user_id": user_id}, {"_id": 1})
         if not k:
             return fail("Application not found.", 404)
-        c.execute("UPDATE kyc SET status=?, reason=?, reviewed_at=? WHERE user_id=?",
-                  (state, reason if state == "rejected" else None, now(), user_id))
-        c.execute("UPDATE users SET status=? WHERE id=?",
-                  ("verified" if state == "approved" else "kyc_rejected", user_id))
+        c.kyc.update_one({"user_id": user_id}, {"$set": {
+            "status": state, "reason": reason if state == "rejected" else None, "reviewed_at": now()}})
+        c.users.update_one({"id": user_id}, {"$set": {
+            "status": "verified" if state == "approved" else "kyc_rejected"}})
     return ok(message=f"KYC {state}.")
 
 # NOTE: the admin panel sends the *user id* in these two URLs.
@@ -591,10 +637,14 @@ def admin_reject(user_id):
 @admin_required
 def admin_reports():
     with db() as c:
-        rows = c.execute("""SELECT r.id, r.reason, r.created_at, a.email AS reporter, b.email AS reported
-              FROM reports r JOIN users a ON a.id=r.reporter_id JOIN users b ON b.id=r.reported_id
-              ORDER BY r.id DESC""").fetchall()
-    return ok(reports=[dict(r) for r in rows])
+        rows = []
+        for r in c.reports.find().sort("id", DESCENDING):
+            reporter = c.users.find_one({"id": r["reporter_id"]}, {"email": 1})
+            reported = c.users.find_one({"id": r["reported_id"]}, {"email": 1})
+            if reporter and reported:
+                rows.append({"id": r["id"], "reason": r.get("reason"), "created_at": r["created_at"],
+                             "reporter": reporter["email"], "reported": reported["email"]})
+    return ok(reports=rows)
 
 # ------------------------------------------------------------------------ profile
 @app.post("/api/profile")
@@ -640,41 +690,65 @@ def save_profile():
                 new_files[i] = (data, kind)
         if not all(photos[i] or i in new_files for i in range(3)):
             return fail("Please upload all 3 profile photos.")
-        for i, (data, kind) in new_files.items():
-            name = f"{secrets.token_hex(12)}.{kind}"
-            (PROFILE_DIR / name).write_bytes(data)
-            if photos[i]:
-                replaced.append(photos[i])
-            photos[i] = name
-        vals = (nickname, age, gender, course, year, g("height", 20), g("hometown", 60), host, religion,
-                g("hobbies", 200), g("bio", 300), *answers, json.dumps(photos), now(), uid)
-        c.execute("""INSERT INTO profiles(nickname,age,gender,course,year,height,hometown,hosteller,religion,hobbies,
-                     bio,q1,q2,q3,photos,updated_at,user_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                     ON CONFLICT(user_id) DO UPDATE SET nickname=excluded.nickname, age=excluded.age,
-                     gender=excluded.gender, course=excluded.course, year=excluded.year, height=excluded.height,
-                     hometown=excluded.hometown, hosteller=excluded.hosteller, religion=excluded.religion,
-                     hobbies=excluded.hobbies, bio=excluded.bio, q1=excluded.q1, q2=excluded.q2, q3=excluded.q3,
-                     photos=excluded.photos, updated_at=excluded.updated_at""", vals)
-        row = get_profile_row(c, uid)
-    for name in replaced:
+        uploaded = []
         try:
-            (PROFILE_DIR / name).unlink()
-        except OSError:
-            pass
+            for i, (data, kind) in new_files.items():
+                asset = upload_media(data, "profiles", uid, kind)
+                uploaded.append(asset)
+                if photos[i]:
+                    replaced.append(photos[i])
+                photos[i] = asset
+        except MediaStorageError as exc:
+            for asset in uploaded:
+                delete_media(asset)
+            return fail(str(exc), 503)
+        values = {"nickname": nickname, "age": age, "gender": gender, "course": course, "year": year,
+                  "height": g("height", 20), "hometown": g("hometown", 60), "hosteller": host,
+                  "religion": religion, "hobbies": g("hobbies", 200), "bio": g("bio", 300),
+                  "q1": answers[0], "q2": answers[1], "q3": answers[2], "photos": photos, "updated_at": now()}
+        c.profiles.update_one({"user_id": uid}, {"$set": values, "$setOnInsert": {"user_id": uid}}, upsert=True)
+        row = get_profile_row(c, uid)
+    for reference in replaced:
+        cleanup_media_reference(reference, PROFILE_DIR)
     return ok(message="Profile saved.", profile=own_profile(row), next="dashboard.html")
 
 @app.get("/api/profile/<int:uid>")
 @verified_required
 def get_profile(uid):
     with db() as c:
-        row = c.execute("""SELECT p.* FROM profiles p JOIN users u ON u.id=p.user_id
-                           WHERE p.user_id=? AND u.status='verified'""", (uid,)).fetchone()
+        row = c.profiles.find_one({"user_id": uid})
+        user = c.users.find_one({"id": uid, "status": "verified"}, {"_id": 1})
+        if not user:
+            row = None
     if not row:
         return fail("Profile not found.", 404)
     return ok(profile=public_profile(row))
 
+@app.get("/media/profile/<int:uid>/<int:index>")
+def profile_media(uid, index):
+    u = current_user()
+    if not (session.get("aid") or (u and u["status"] == "verified")):
+        return fail("Please log in first.", 401)
+    with db() as c:
+        profile = c.profiles.find_one({"user_id": uid})
+    photos = photo_list(profile) if profile else []
+    if index < 0 or index >= len(photos):
+        return fail("Photo not found.", 404)
+    photo = photos[index]
+    if isinstance(photo, dict) and photo.get("public_id"):
+        try:
+            return redirect(private_media_url(photo), code=302)
+        except (CloudinaryError, ValueError):
+            log.exception("Could not create a signed profile photo URL.")
+            return fail("The profile photo is temporarily unavailable.", 502)
+    if not isinstance(photo, str):
+        return fail("Photo not found.", 404)
+    resp = send_from_directory(PROFILE_DIR, photo)
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
 @app.get("/media/profile/<path:filename>")
-def profile_media(filename):
+def legacy_profile_media(filename):
     u = current_user()
     if not (session.get("aid") or (u and u["status"] == "verified")):
         return fail("Please log in first.", 401)
@@ -691,21 +765,21 @@ def discover():
         mine = get_profile_row(c, uid)
         if not mine:
             return ok(profiles=[], needs_profile=True)
-        rows = c.execute("""
-            SELECT p.* FROM profiles p JOIN users u ON u.id = p.user_id
-            WHERE u.status='verified' AND p.user_id <> ?
-              AND p.user_id NOT IN (SELECT to_user FROM likes WHERE from_user=?)
-              AND p.user_id NOT IN (SELECT to_user FROM passes WHERE from_user=?)
-              AND p.user_id NOT IN (SELECT reported_id FROM reports WHERE reporter_id=?)
-              AND p.user_id NOT IN (SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END
-                                    FROM connections WHERE user_a=? OR user_b=?)""",
-                         (uid,) * 7).fetchall()
+        excluded = {uid}
+        excluded.update(r["to_user"] for r in c.likes.find({"from_user": uid}, {"to_user": 1}))
+        excluded.update(r["to_user"] for r in c.passes.find({"from_user": uid}, {"to_user": 1}))
+        excluded.update(r["reported_id"] for r in c.reports.find({"reporter_id": uid}, {"reported_id": 1}))
+        for connection in c.connections.find({"$or": [{"user_a": uid}, {"user_b": uid}]}):
+            excluded.add(connection["user_b"] if connection["user_a"] == uid else connection["user_a"])
+        verified_ids = [u["id"] for u in c.users.find({"status": "verified"}, {"id": 1})]
+        rows = list(c.profiles.find({"user_id": {"$in": verified_ids, "$nin": list(excluded)}}))
     ranked = sorted(((score(mine, r), r) for r in rows), key=lambda t: (-t[0], t[1]["user_id"]))
     return ok(profiles=[public_profile(r, s) for s, r in ranked[:100]])
 
 def target_profile(c, uid, target):
-    return c.execute("""SELECT p.* FROM profiles p JOIN users u ON u.id=p.user_id
-                        WHERE p.user_id=? AND u.status='verified' AND p.user_id<>?""", (target, uid)).fetchone()
+    if target == uid or not c.users.find_one({"id": target, "status": "verified"}, {"_id": 1}):
+        return None
+    return c.profiles.find_one({"user_id": target})
 
 def target_id(d):
     try:
@@ -721,13 +795,16 @@ def like():
         row = target_profile(c, uid, t) if t else None
         if not row:
             return fail("Student not found.", 404)
-        c.execute("INSERT OR IGNORE INTO likes(from_user,to_user,created_at) VALUES(?,?,?)", (uid, t, now()))
-        c.execute("DELETE FROM passes WHERE from_user=? AND to_user=?", (uid, t))
-        match = c.execute("SELECT 1 FROM likes WHERE from_user=? AND to_user=?", (t, uid)).fetchone() is not None
+        c.likes.update_one({"from_user": uid, "to_user": t},
+                           {"$setOnInsert": {"id": allocate_id(c, "likes"), "created_at": now()}},
+                           upsert=True)
+        c.passes.delete_one({"from_user": uid, "to_user": t})
+        match = c.likes.find_one({"from_user": t, "to_user": uid}, {"_id": 1}) is not None
         if match:
             a, b = sorted((uid, t))
-            c.execute("INSERT OR IGNORE INTO connections(user_a,user_b,status,created_at) VALUES(?,?, 'accepted', ?)",
-                      (a, b, now()))
+            c.connections.update_one({"user_a": a, "user_b": b},
+                {"$setOnInsert": {"id": allocate_id(c, "connections"), "status": "accepted",
+                                  "created_at": now()}}, upsert=True)
     if match:
         with db() as c:
             me_p = get_profile_row(c, uid)
@@ -741,7 +818,9 @@ def pass_profile():
     with db() as c:
         if not t or not target_profile(c, uid, t):
             return fail("Student not found.", 404)
-        c.execute("INSERT OR IGNORE INTO passes(from_user,to_user,created_at) VALUES(?,?,?)", (uid, t, now()))
+        c.passes.update_one({"from_user": uid, "to_user": t},
+            {"$setOnInsert": {"id": allocate_id(c, "passes"), "created_at": now()}},
+            upsert=True)
     return ok()
 
 @app.post("/api/report")
@@ -752,8 +831,9 @@ def report():
     with db() as c:
         if not t or not target_profile(c, uid, t):
             return fail("Student not found.", 404)
-        c.execute("INSERT OR IGNORE INTO reports(reporter_id,reported_id,reason,created_at) VALUES(?,?,?,?)",
-                  (uid, t, clean(d.get("reason"), 300), now()))
+        c.reports.update_one({"reporter_id": uid, "reported_id": t},
+            {"$setOnInsert": {"id": allocate_id(c, "reports"), "reason": clean(d.get("reason"), 300),
+                              "created_at": now()}}, upsert=True)
     return ok(message="Thanks. This report will be reviewed.")
 
 # ------------------------------------------------- live chat (Server-Sent Events)
@@ -779,13 +859,12 @@ def sse(event, data):
 
 def is_connected(c, a, b):
     x, y = sorted((a, b))
-    return c.execute("SELECT 1 FROM connections WHERE user_a=? AND user_b=? AND status='accepted'",
-                     (x, y)).fetchone() is not None
+    return c.connections.find_one({"user_a": x, "user_b": y, "status": "accepted"}, {"_id": 1}) is not None
 
 def connected_ids(c, uid):
-    return [r["o"] for r in c.execute(
-        """SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END AS o FROM connections
-           WHERE (user_a=? OR user_b=?) AND status='accepted'""", (uid, uid, uid))]
+    return [r["user_b"] if r["user_a"] == uid else r["user_a"]
+            for r in c.connections.find({"$or": [{"user_a": uid}, {"user_b": uid}],
+                                         "status": "accepted"})]
 
 def announce_presence(uid, online, last_seen=None):
     with db() as c:
@@ -796,14 +875,16 @@ def announce_presence(uid, online, last_seen=None):
 def mark_delivered(uid):
     """Messages sent to uid while offline count as delivered as soon as uid connects."""
     with db() as c:
-        rows = c.execute("""SELECT sender_id, MAX(id) AS top FROM messages
-                            WHERE receiver_id=? AND delivered_at IS NULL GROUP BY sender_id""", (uid,)).fetchall()
+        rows = list(c.messages.aggregate([
+            {"$match": {"receiver_id": uid, "delivered_at": None}},
+            {"$group": {"_id": "$sender_id", "top": {"$max": "$id"}}}
+        ]))
         ts = now()
         for r in rows:
-            c.execute("""UPDATE messages SET delivered_at=? WHERE receiver_id=? AND sender_id=?
-                         AND delivered_at IS NULL AND id<=?""", (ts, uid, r["sender_id"], r["top"]))
+            c.messages.update_many({"receiver_id": uid, "sender_id": r["_id"], "delivered_at": None,
+                                    "id": {"$lte": r["top"]}}, {"$set": {"delivered_at": ts}})
     for r in rows:
-        publish(r["sender_id"], "delivered", {"peer": uid, "up_to": r["top"]})
+        publish(r["_id"], "delivered", {"peer": uid, "up_to": r["top"]})
 
 def msg_status(r):
     return "read" if r["read_at"] else ("delivered" if r["delivered_at"] else "sent")
@@ -845,7 +926,7 @@ def stream():
             if last:
                 ts = now()
                 with db() as c:
-                    c.execute("UPDATE users SET last_seen=? WHERE id=?", (ts, uid))
+                    c.users.update_one({"id": uid}, {"$set": {"last_seen": ts}})
                 announce_presence(uid, False, ts)
 
     return Response(gen(), mimetype="text/event-stream",
@@ -858,22 +939,21 @@ def connections():
     out = []
     with db() as c:
         for other in connected_ids(c, uid):
-            p = c.execute("""SELECT p.*, u.last_seen FROM profiles p JOIN users u ON u.id=p.user_id
-                             WHERE p.user_id=? AND u.status='verified'""", (other,)).fetchone()
-            if not p:
+            p = c.profiles.find_one({"user_id": other})
+            u = c.users.find_one({"id": other, "status": "verified"}, {"last_seen": 1})
+            if not p or not u:
                 continue
-            m = c.execute("""SELECT id, sender_id, body, created_at, delivered_at, read_at FROM messages
-                             WHERE (sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?)
-                             ORDER BY id DESC LIMIT 1""", (uid, other, other, uid)).fetchone()
-            unread = c.execute("""SELECT COUNT(*) n FROM messages WHERE sender_id=? AND receiver_id=?
-                                  AND read_at IS NULL""", (other, uid)).fetchone()["n"]
-            cx_row = c.execute("SELECT created_at FROM connections WHERE user_a=? AND user_b=?",
-                               tuple(sorted((uid, other)))).fetchone()
+            pair = {"$or": [{"sender_id": uid, "receiver_id": other},
+                            {"sender_id": other, "receiver_id": uid}]}
+            m = c.messages.find_one(pair, sort=[("id", DESCENDING)])
+            unread = c.messages.count_documents({"sender_id": other, "receiver_id": uid, "read_at": None})
+            a, b = sorted((uid, other))
+            cx_row = c.connections.find_one({"user_a": a, "user_b": b}, {"created_at": 1})
             photos = photo_list(p)
             out.append({"user_id": other, "name": p["nickname"], "age": p["age"],
-                        "photo": f"/media/profile/{photos[0]}" if photos else None,
+                        "photo": profile_photo_url(other, 0) if photos else None,
                         "matched_at": cx_row["created_at"], "unread": unread,
-                        "online": is_online(other), "last_seen": p["last_seen"],
+                        "online": is_online(other), "last_seen": u.get("last_seen"),
                         "last_message": {"body": m["body"], "mine": m["sender_id"] == uid,
                                          "created_at": m["created_at"], "status": msg_status(m)} if m else None,
                         "_sort": m["created_at"] if m else cx_row["created_at"]})
@@ -888,19 +968,19 @@ def get_messages(other):
         after = int(request.args.get("after", 0))
     except ValueError:
         after = 0
-    base = """SELECT id, sender_id, body, created_at, delivered_at, read_at FROM messages
-              WHERE ((sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?))"""
-    args = (uid, other, other, uid)
+    pair = {"$or": [{"sender_id": uid, "receiver_id": other},
+                    {"sender_id": other, "receiver_id": uid}]}
     with db() as c:
         if not is_connected(c, uid, other):
             return fail("You can message only a connected student.", 403)
         if after:
-            rows = c.execute(base + " AND id>? ORDER BY id LIMIT 500", args + (after,)).fetchall()
+            rows = list(c.messages.find({**pair, "id": {"$gt": after}}).sort("id", ASCENDING).limit(500))
         else:  # first load: the most recent 500 messages
-            rows = list(reversed(c.execute(base + " ORDER BY id DESC LIMIT 500", args).fetchall()))
-        seen = c.execute("SELECT last_seen FROM users WHERE id=?", (other,)).fetchone()
+            rows = list(c.messages.find(pair).sort("id", DESCENDING).limit(500))
+            rows.reverse()
+        seen = c.users.find_one({"id": other}, {"last_seen": 1})
     return ok(messages=[msg_dict(r, uid) for r in rows],
-              peer={"online": is_online(other), "last_seen": seen["last_seen"] if seen else None})
+              peer={"online": is_online(other), "last_seen": seen.get("last_seen") if seen else None})
 
 @app.post("/api/messages")
 @verified_required
@@ -921,8 +1001,8 @@ def send_message():
             return fail("You can message only a connected student.", 403)
         ts = now()
         delivered = ts if is_online(other) else None
-        mid = c.execute("INSERT INTO messages(sender_id,receiver_id,body,created_at,delivered_at) VALUES(?,?,?,?,?)",
-                        (uid, other, body, ts, delivered)).lastrowid
+        mid = insert(c, "messages", {"sender_id": uid, "receiver_id": other, "body": body,
+                                     "created_at": ts, "delivered_at": delivered, "read_at": None})
     m = {"id": mid, "mine": True, "body": body, "created_at": ts, "status": "delivered" if delivered else "sent"}
     publish(other, "message", {"peer": uid, "message": {**m, "mine": False}})
     publish(uid, "message", {"peer": other, "message": m})      # keeps the sender's other tabs in sync
@@ -935,13 +1015,16 @@ def read_messages(other):
     with db() as c:
         if not is_connected(c, uid, other):
             return fail("You can message only a connected student.", 403)
-        top = c.execute("""SELECT MAX(id) AS top FROM messages WHERE sender_id=? AND receiver_id=?
-                           AND read_at IS NULL""", (other, uid)).fetchone()["top"]
+        newest = c.messages.find_one({"sender_id": other, "receiver_id": uid, "read_at": None},
+                                     {"id": 1}, sort=[("id", DESCENDING)])
+        top = newest["id"] if newest else None
         if top:
             ts = now()
-            c.execute("""UPDATE messages SET read_at=?, delivered_at=COALESCE(delivered_at,?)
-                         WHERE sender_id=? AND receiver_id=? AND read_at IS NULL AND id<=?""",
-                      (ts, ts, other, uid, top))
+            c.messages.update_many({"sender_id": other, "receiver_id": uid, "read_at": None,
+                                    "id": {"$lte": top}},
+                                   {"$set": {"read_at": ts}})
+            c.messages.update_many({"sender_id": other, "receiver_id": uid, "delivered_at": None,
+                                    "id": {"$lte": top}}, {"$set": {"delivered_at": ts}})
     if top:
         publish(other, "read", {"peer": uid, "up_to": top})
         publish(uid, "read_self", {"peer": other})
@@ -992,14 +1075,15 @@ def forgot_password():
     if not allowed(f"forgot:{request.remote_addr}", 5, 3600):
         return fail("Too many requests. Please try again later.", 429)
     with db() as c:
-        u = c.execute("SELECT id, email FROM users WHERE email=?", (ident,)).fetchone()
+        u = c.users.find_one({"email": ident}, {"_id": 0, "id": 1, "email": 1})
         if not u:
             return generic
         token = secrets.token_urlsafe(32)
-        c.execute("UPDATE password_resets SET used=1 WHERE user_id=? AND used=0", (u["id"],))
-        c.execute("INSERT INTO password_resets(user_id,token_hash,expires_at) VALUES(?,?,?)",
-                  (u["id"], hashlib.sha256(token.encode()).hexdigest(),
-                   (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(timespec="seconds")))
+        c.password_resets.update_many({"user_id": u["id"], "used": 0}, {"$set": {"used": 1}})
+        insert(c, "password_resets", {"user_id": u["id"],
+            "token_hash": hashlib.sha256(token.encode()).hexdigest(),
+            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(timespec="seconds"),
+            "used": 0})
     base = os.getenv("PUBLIC_URL", "").strip().rstrip("/") or request.host_url.rstrip("/")
     link = f"{base}/reset-password.html?token={token}"
     if "@" in u["email"]:
@@ -1018,11 +1102,11 @@ def reset_password():
         return fail("Password must contain at least 6 characters.")
     th = hashlib.sha256(token.encode()).hexdigest()
     with db() as c:
-        r = c.execute("SELECT id, user_id, expires_at, used FROM password_resets WHERE token_hash=?", (th,)).fetchone()
+        r = c.password_resets.find_one({"token_hash": th})
         if not r or r["used"] or datetime.fromisoformat(r["expires_at"]) < datetime.now(timezone.utc):
             return fail("This reset link is invalid or has expired.", 400)
-        c.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(pw), r["user_id"]))
-        c.execute("UPDATE password_resets SET used=1 WHERE id=?", (r["id"],))
+        c.users.update_one({"id": r["user_id"]}, {"$set": {"password_hash": generate_password_hash(pw)}})
+        c.password_resets.update_one({"id": r["id"], "used": 0}, {"$set": {"used": 1}})
     return ok(message="Password updated. You can now log in.")
 
 # --------------------------------------------------------------- serve frontend

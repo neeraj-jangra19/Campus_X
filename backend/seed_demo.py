@@ -5,7 +5,7 @@
     python seed_demo.py --reset               # remove the demo students again
 
 Every demo account has the password  Demo@123  (login e.g. aarav@demo.campusx)."""
-import argparse, json, secrets, struct, sys, zlib
+import argparse, struct, sys, zlib
 from werkzeug.security import generate_password_hash
 import app as A
 
@@ -44,33 +44,44 @@ def main():
     ap.add_argument("--reset", action="store_true")
     a = ap.parse_args()
     with A.db() as c:
-        for r in c.execute("SELECT p.photos FROM profiles p JOIN users u ON u.id=p.user_id WHERE u.email LIKE '%@demo.campusx'").fetchall():
-            for name in json.loads(r["photos"]):
-                try: (A.PROFILE_DIR / name).unlink()
-                except OSError: pass
-        c.execute("DELETE FROM users WHERE email LIKE '%@demo.campusx'")
+        demo_users = list(c.users.find({"email": {"$regex": "@demo\\.campusx$"}}))
+        demo_ids = [u["id"] for u in demo_users]
+        for r in c.profiles.find({"user_id": {"$in": demo_ids}}, {"photos": 1}):
+            for photo in A.photo_list(r):
+                A.cleanup_media_reference(photo, A.PROFILE_DIR)
+        c.profiles.delete_many({"user_id": {"$in": demo_ids}})
+        c.kyc.delete_many({"user_id": {"$in": demo_ids}})
+        c.likes.delete_many({"$or": [{"from_user": {"$in": demo_ids}}, {"to_user": {"$in": demo_ids}}]})
+        c.passes.delete_many({"$or": [{"from_user": {"$in": demo_ids}}, {"to_user": {"$in": demo_ids}}]})
+        c.connections.delete_many({"$or": [{"user_a": {"$in": demo_ids}}, {"user_b": {"$in": demo_ids}}]})
+        c.messages.delete_many({"$or": [{"sender_id": {"$in": demo_ids}}, {"receiver_id": {"$in": demo_ids}}]})
+        c.reports.delete_many({"$or": [{"reporter_id": {"$in": demo_ids}}, {"reported_id": {"$in": demo_ids}}]})
+        c.password_resets.delete_many({"user_id": {"$in": demo_ids}})
+        c.users.delete_many({"id": {"$in": demo_ids}})
         if a.reset:
             print("Demo students removed."); return
         pw = generate_password_hash("Demo@123")
         ids = []
         for nick, full, age, gender, course, year, height, town, host, hobbies, bio, answers, color in DEMO:
-            uid = c.execute("INSERT INTO users(full_name,email,password_hash,status,created_at) VALUES(?,?,?,'verified',?)",
-                            (full, f"{nick.lower()}@demo.campusx", pw, A.now())).lastrowid
+            uid = A.insert(c, "users", {"full_name": full, "email": f"{nick.lower()}@demo.campusx",
+                "password_hash": pw, "status": "verified", "created_at": A.now()})
             photos = []
             for i in range(3):
-                name = f"{secrets.token_hex(12)}.png"
-                (A.PROFILE_DIR / name).write_bytes(png(tuple((v + i * 25) % 256 for v in color)))
-                photos.append(name)
-            c.execute("""INSERT INTO profiles(user_id,nickname,age,gender,course,year,height,hometown,hosteller,religion,
-                         hobbies,bio,q1,q2,q3,photos,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?)""",
-                      (uid, nick, age, gender, course, year, height, town, host, hobbies, bio, *answers, json.dumps(photos), A.now()))
+                asset = A.upload_media(png(tuple((v + i * 25) % 256 for v in color)),
+                                        "profiles", uid, "png")
+                photos.append(asset)
+            c.profiles.insert_one({"user_id": uid, "nickname": nick, "age": age, "gender": gender,
+                "course": course, "year": year, "height": height, "hometown": town, "hosteller": host,
+                "religion": "", "hobbies": hobbies, "bio": bio, "q1": answers[0], "q2": answers[1],
+                "q3": answers[2], "photos": photos, "updated_at": A.now()})
             ids.append(uid)
         if a.likes:
-            me = c.execute("SELECT id FROM users WHERE email=?", (a.likes.strip().lower(),)).fetchone()
+            me = c.users.find_one({"email": a.likes.strip().lower()}, {"id": 1})
             if not me:
                 print(f"Account {a.likes} not found. Sign up first, then run the command again."); sys.exit(1)
             for uid in ids:
-                c.execute("INSERT OR IGNORE INTO likes(from_user,to_user,created_at) VALUES(?,?,?)", (uid, me["id"], A.now()))
+                c.likes.update_one({"from_user": uid, "to_user": me["id"]},
+                    {"$setOnInsert": {"id": A.allocate_id(c, "likes"), "created_at": A.now()}}, upsert=True)
     print(f"Added {len(DEMO)} demo students (password: Demo@123)." + (f" They have all liked {a.likes}." if a.likes else ""))
 
 if __name__ == "__main__":
